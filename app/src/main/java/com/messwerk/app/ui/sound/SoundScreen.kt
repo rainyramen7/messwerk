@@ -109,7 +109,7 @@ fun SoundScreen(
         permissionRequestedOnce = true
     }
 
-    val monitor = remember { DecibelMonitor() }
+    val monitor = remember { DecibelMonitor(context) }
     var isPaused by rememberSaveable { mutableStateOf(false) }
     var offsetDb by rememberSaveable { mutableIntStateOf(prefs.getDbOffset()) }
 
@@ -259,6 +259,12 @@ fun SoundScreenContent(
     }
     val peakIsLoud by remember { derivedStateOf { peakTenths >= 750 } }
 
+    val sourceBadge by remember(hasMicPermission) {
+        derivedStateOf {
+            if (hasMicPermission) telemetryState.value.inputSourceBadge else "STANDBY"
+        }
+    }
+
     Column(
         modifier = modifier
             .fillMaxSize()
@@ -274,7 +280,7 @@ fun SoundScreenContent(
         ) {
             Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 Text(
-                    text = "ACOUSTIC LEVEL · dB(A)",
+                    text = "dB(A) · $sourceBadge",
                     color = c.inkMuted,
                     fontFamily = FontFamily.Monospace,
                     fontWeight = FontWeight.SemiBold,

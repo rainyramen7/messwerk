@@ -134,8 +134,15 @@ class AWeightingFilter(sampleRateHz: Int = 44_100) {
     companion object {
         private const val INV_32768 = 1.0 / 32768.0
         const val DEFAULT_FULL_SCALE_SPL = 96.0
+        // Android CDD §5.4 AUDIO_SOURCE_UNPROCESSED leaves high headroom (~118–130 dB SPL @ 0 dBFS)
+        const val UNPROCESSED_FULL_SCALE_SPL = 118.0
         const val MIN_DISPLAY_DB = 20.0f
         const val MAX_DISPLAY_DB = 115.0f
+
+        fun fullScaleSplFromSensitivity(sensitivityDbfsAt94: Float): Double? {
+            if (!sensitivityDbfsAt94.isFinite() || sensitivityDbfsAt94 !in -55f..-15f) return null
+            return (94.0 - sensitivityDbfsAt94.toDouble()).coerceIn(106.0, 134.0)
+        }
 
         fun rmsToSplDb(
             rmsNormalized: Double,

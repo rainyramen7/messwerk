@@ -88,7 +88,8 @@ fun SoundAluminumPreview() {
                 avgDb = 47.2f,
                 peakDb = 78.5f,
                 history = SoundHistory(values = values, headIndex = 0, version = 42L),
-                tickCount = 42L
+                tickCount = 42L,
+                inputSourceBadge = "RAW · 48k"
             )
         )
     }

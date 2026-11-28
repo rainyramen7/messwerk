@@ -1,9 +1,13 @@
 package com.messwerk.app.audio
 
 import android.annotation.SuppressLint
+import android.content.Context
 import android.media.AudioFormat
+import android.media.AudioManager
 import android.media.AudioRecord
 import android.media.MediaRecorder
+import android.media.MicrophoneInfo
+import android.os.Build
 import android.os.Process
 import androidx.compose.runtime.Immutable
 import kotlinx.coroutines.CoroutineScope
@@ -50,14 +54,29 @@ data class SoundTelemetry(
     val avgDb: Float = 32.0f,
     val peakDb: Float = 32.0f,
     val history: SoundHistory = SoundHistory(FloatArray(HISTORY_SIZE) { 32.0f }, 0, 0L),
-    val tickCount: Long = 0L
+    val tickCount: Long = 0L,
+    val inputSourceBadge: String = "STANDBY"
 ) {
     companion object {
         const val HISTORY_SIZE = 200
     }
 }
 
-class DecibelMonitor {
+class DecibelMonitor(context: Context) {
+    private val appContext = context.applicationContext
+    private val audioManager = appContext.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+
+    private val supportsUnprocessedProperty: Boolean =
+        audioManager?.getProperty(AudioManager.PROPERTY_SUPPORT_AUDIO_SOURCE_UNPROCESSED) == "true"
+
+    private val preferredSampleRateHz: Int = run {
+        val raw = audioManager?.getProperty(AudioManager.PROPERTY_OUTPUT_SAMPLE_RATE)?.toIntOrNull()
+        when (raw) {
+            48_000, 44_100 -> raw
+            else -> 48_000
+        }
+    }
+
     private val _telemetry = MutableStateFlow(SoundTelemetry())
     val telemetry: StateFlow<SoundTelemetry> = _telemetry.asStateFlow()
 
@@ -83,7 +102,6 @@ class DecibelMonitor {
     fun setPaused(pause: Boolean) {
         pausedFlow.value = pause
         if (pause) {
-            // Immediately release/stop the active AudioRecord so mic hardware & privacy dot turn off
             runCatching { activeRecorder?.stop() }
         }
     }
@@ -125,18 +143,16 @@ class DecibelMonitor {
         audioDispatcher.close()
     }
 
+    private data class RecorderSession(
+        val recorder: AudioRecord,
+        val sampleRateHz: Int,
+        val audioSource: Int
+    )
+
     @SuppressLint("MissingPermission")
     private suspend fun CoroutineScope.runCaptureLoop() {
-        val sampleRate = 44_100
         val channelConfig = AudioFormat.CHANNEL_IN_MONO
         val audioFormat = AudioFormat.ENCODING_PCM_16BIT
-        val minBufBytes = AudioRecord.getMinBufferSize(sampleRate, channelConfig, audioFormat)
-        if (minBufBytes <= 0) return
-
-        val bufferBytes = max(minBufBytes * 2, 4096)
-        val chunkSamples = 1764 // ~40ms window -> ~25 Hz seismograph update rate
-        val pcmBuffer = ShortArray(chunkSamples)
-        val filter = AWeightingFilter(sampleRate)
 
         val ring = FloatArray(SoundTelemetry.HISTORY_SIZE) { 32.0f }
         var writeIdx = 0
@@ -150,34 +166,39 @@ class DecibelMonitor {
         var ticks = _telemetry.value.tickCount
 
         while (isActive) {
-            // Suspend completely while paused: mic HAL off, 0% CPU, green privacy dot off
             if (pausedFlow.value) {
                 pausedFlow.first { !it }
                 if (!isActive) break
-                filter.reset()
             }
 
-            val recorder = createRecorder(sampleRate, channelConfig, audioFormat, bufferBytes)
-            if (recorder == null) {
+            val session = createRecorder(channelConfig, audioFormat)
+            if (session == null) {
                 delay(400L)
                 continue
             }
+
+            val recorder = session.recorder
+            val sampleRate = session.sampleRateHz
+            val chunkSamples = (sampleRate * 40) / 1000 // exact 40ms window -> 25 Hz
+            val pcmBuffer = ShortArray(chunkSamples)
+            val filter = AWeightingFilter(sampleRate)
+            val badge = buildSourceBadge(session.audioSource, sampleRate)
             activeRecorder = recorder
 
             try {
                 recorder.startRecording()
+                val fullScaleSpl = resolveFullScaleSpl(recorder, session.audioSource)
 
                 while (isActive && !pausedFlow.value) {
                     val read = recorder.read(pcmBuffer, 0, pcmBuffer.size)
                     if (read < 0) {
-                        // Mic preempted (e.g., phone call) — break out & back off instead of CPU spinning
                         delay(250L)
                         break
                     }
                     if (read == 0) continue
 
                     val rms = filter.computeWeightedRms(pcmBuffer, read)
-                    val instantDb = AWeightingFilter.rmsToSplDb(rms)
+                    val instantDb = AWeightingFilter.rmsToSplDb(rms, referenceSplAtFullScale = fullScaleSpl)
 
                     if (!hasFirstSample) {
                         smoothedDb = instantDb
@@ -185,7 +206,6 @@ class DecibelMonitor {
                         ring.fill(instantDb)
                         writeIdx = 0
                     } else {
-                        // IEC Fast-like ballistic response: crisp attack, natural decay
                         val alpha = if (instantDb > smoothedDb) 0.55f else 0.28f
                         smoothedDb += alpha * (instantDb - smoothedDb)
                     }
@@ -208,7 +228,6 @@ class DecibelMonitor {
                     ticks++
 
                     val avg = (sessionSum / sessionCount.coerceAtLeast(1L)).toFloat()
-                    // Copy primitive FloatArray once (~800 bytes, zero boxed Float allocations)
                     val snapshot = SoundHistory(
                         values = ring.copyOf(),
                         headIndex = writeIdx,
@@ -220,7 +239,8 @@ class DecibelMonitor {
                         avgDb = avg,
                         peakDb = sessionPeak,
                         history = snapshot,
-                        tickCount = ticks
+                        tickCount = ticks,
+                        inputSourceBadge = badge
                     )
                 }
             } catch (_: SecurityException) {
@@ -237,26 +257,58 @@ class DecibelMonitor {
         }
     }
 
+    private fun resolveFullScaleSpl(recorder: AudioRecord, audioSource: Int): Double {
+        if (audioSource != MediaRecorder.AudioSource.UNPROCESSED) {
+            return AWeightingFilter.DEFAULT_FULL_SCALE_SPL
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            val halFullScale = runCatching {
+                recorder.activeMicrophones.firstOrNull()?.let { mic ->
+                    if (mic.sensitivity != MicrophoneInfo.SENSITIVITY_UNKNOWN) {
+                        AWeightingFilter.fullScaleSplFromSensitivity(mic.sensitivity)
+                    } else null
+                }
+            }.getOrNull()
+            if (halFullScale != null) return halFullScale
+        }
+        return AWeightingFilter.UNPROCESSED_FULL_SCALE_SPL
+    }
+
+    private fun buildSourceBadge(audioSource: Int, sampleRateHz: Int): String {
+        val rateTag = if (sampleRateHz == 48_000) "48k" else "44k"
+        val srcTag = when (audioSource) {
+            MediaRecorder.AudioSource.UNPROCESSED ->
+                if (supportsUnprocessedProperty) "RAW" else "UNPROC"
+            MediaRecorder.AudioSource.VOICE_RECOGNITION -> "VOICE"
+            else -> "MIC"
+        }
+        return "$srcTag · $rateTag"
+    }
+
     @SuppressLint("MissingPermission")
     private fun createRecorder(
-        sampleRate: Int,
         channelConfig: Int,
-        audioFormat: Int,
-        bufferBytes: Int
-    ): AudioRecord? {
-        val sources = listOf(
+        audioFormat: Int
+    ): RecorderSession? {
+        val rates = if (preferredSampleRateHz == 48_000) intArrayOf(48_000, 44_100) else intArrayOf(44_100, 48_000)
+        val sources = intArrayOf(
             MediaRecorder.AudioSource.UNPROCESSED,
             MediaRecorder.AudioSource.VOICE_RECOGNITION,
             MediaRecorder.AudioSource.MIC
         )
-        for (src in sources) {
-            val rec = runCatching {
-                AudioRecord(src, sampleRate, channelConfig, audioFormat, bufferBytes)
-            }.getOrNull()
-            if (rec != null && rec.state == AudioRecord.STATE_INITIALIZED) {
-                return rec
+        for (rate in rates) {
+            val minBufBytes = AudioRecord.getMinBufferSize(rate, channelConfig, audioFormat)
+            if (minBufBytes <= 0) continue
+            val bufferBytes = max(minBufBytes * 2, 4096)
+            for (src in sources) {
+                val rec = runCatching {
+                    AudioRecord(src, rate, channelConfig, audioFormat, bufferBytes)
+                }.getOrNull()
+                if (rec != null && rec.state == AudioRecord.STATE_INITIALIZED) {
+                    return RecorderSession(rec, rate, src)
+                }
+                rec?.release()
             }
-            rec?.release()
         }
         return null
     }

@@ -27,12 +27,21 @@ class AWeightingFilterTest {
     }
 
     @Test
-    fun aWeightingMatchesIec61672CurveAtKeyFrequencies() {
+    fun aWeightingMatchesIec61672CurveAt44kAnd48k() {
         // IEC 61672-1 targets: 1000 Hz = 0.0 dB, 100 Hz = -19.1 dB, 2500 Hz = +1.3 dB, 8000 Hz = -1.1 dB
-        assertEquals(0.0, measureToneGainDb(1000.0), 0.25)
-        assertEquals(-19.1, measureToneGainDb(100.0), 0.6)
-        assertEquals(1.3, measureToneGainDb(2500.0), 0.6)
-        assertEquals(-1.1, measureToneGainDb(8000.0), 1.0)
+        for (rate in intArrayOf(44_100, 48_000)) {
+            assertEquals(0.0, measureToneGainDb(1000.0, rate), 0.25)
+            assertEquals(-19.1, measureToneGainDb(100.0, rate), 0.6)
+            assertEquals(1.3, measureToneGainDb(2500.0, rate), 0.6)
+            assertEquals(-1.1, measureToneGainDb(8000.0, rate), 1.0)
+        }
+    }
+
+    @Test
+    fun sensitivityToFullScaleSplValidatesBounds() {
+        assertEquals(130.0, AWeightingFilter.fullScaleSplFromSensitivity(-36.0f)!!, 0.01)
+        assertEquals(null, AWeightingFilter.fullScaleSplFromSensitivity(-Float.MAX_VALUE))
+        assertEquals(null, AWeightingFilter.fullScaleSplFromSensitivity(0f))
     }
 
     @Test
